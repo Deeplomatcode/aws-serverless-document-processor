@@ -38,7 +38,7 @@ Open `Automated Receipt Processing Tool Architecture.drawio` in [diagrams.net](h
 
 ## Author
 
-Mohammed Bakare, AWS Certified Cloud Practitioner  
+Mohammed Bakare, AWS Certified Solutions Architect – Associate  
 LinkedIn: https://www.linkedin.com/in/mohammed-bakare-94a655288
 
 If this has been useful, you can support my work through [GitHub Sponsors](https://github.com/sponsors/Deeplomatcode).
