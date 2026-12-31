@@ -1,117 +1,131 @@
-Enhanced Documentation: Integrating Amazon Textract into Serverless Document Processing
-Overview
-This guide provides detailed instructions for integrating Amazon Textract into the automated document processing architecture. The solution processes uploaded documents (receipts, invoices) through AWS Textract for text extraction, stores results, and sends user notifications.
+# Add Amazon Textract to the document processor
 
-Architecture Integration Points
-Document Upload: Users upload files through web interface → stored in S3
+This guide sets up a Lambda function that reads each uploaded document with Amazon Textract and saves the text to DynamoDB. It doesn't cover the SES email step.
 
-Text Extraction: Lambda triggers Textract processing on new S3 uploads
+Replace `your-document-bucket`, `REGION` and `ACCOUNT_ID` throughout.
 
-Data Storage: Extracted text stored in DynamoDB
+## Before you start
 
-Notification: SES sends processing results to users
+Create these in the same region:
 
-Step-by-Step Integration Guide
-1. IAM Configuration
-Create IAM role for Lambda with these permissions:
+- An S3 bucket for uploads, with public access blocked
+- A DynamoDB table named `ExtractedTextResults`, with a string partition key named `document_id`
 
-json
+## 1. Set up permissions
+
+Create an IAM role for Lambda. Attach the AWS managed policy `AWSLambdaBasicExecutionRole` for logging, then add this policy:
+
+```json
 {
-    "Version": "2012-10-17",
-    "Statement": [
-        {
-            "Effect": "Allow",
-            "Action": [
-                "textract:AnalyzeDocument",
-                "textract:DetectDocumentText",
-                "textract:GetDocumentAnalysis"
-            ],
-            "Resource": "*"
-        },
-        {
-            "Effect": "Allow",
-            "Action": [
-                "s3:GetObject",
-                "s3:PutObject"
-            ],
-            "Resource": "arn:aws:s3:::your-document-bucket/*"
-        }
-    ]
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "textract:DetectDocumentText",
+      "Resource": "*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "s3:GetObject",
+      "Resource": "arn:aws:s3:::your-document-bucket/*"
+    },
+    {
+      "Effect": "Allow",
+      "Action": "dynamodb:PutItem",
+      "Resource": "arn:aws:dynamodb:REGION:ACCOUNT_ID:table/ExtractedTextResults"
+    }
+  ]
 }
-2. Lambda Function Code (Python)
-python
-import boto3
-import json
+```
 
-textract = boto3.client('textract')
-s3 = boto3.client('s3')
-dynamodb = boto3.resource('dynamodb')
-table = dynamodb.Table('ExtractedTextResults')
+## 2. Create the Lambda function
+
+Create a Python function named `document-processor` with this role. Set the timeout to 30 seconds.
+
+```python
+from datetime import datetime, timezone
+from urllib.parse import unquote_plus
+
+import boto3
+
+textract = boto3.client("textract")
+table = boto3.resource("dynamodb").Table("ExtractedTextResults")
+
 
 def lambda_handler(event, context):
-    # Get bucket and key from S3 trigger event
-    bucket = event['Records'][0]['s3']['bucket']['name']
-    key = event['Records'][0]['s3']['object']['key']
-    
-    try:
-        # Call Textract
+    for record in event["Records"]:
+        bucket = record["s3"]["bucket"]["name"]
+        # S3 encodes file names in events, so "my receipt.png" arrives as "my+receipt.png".
+        key = unquote_plus(record["s3"]["object"]["key"])
+
         response = textract.detect_document_text(
-            Document={'S3Object': {'Bucket': bucket, 'Name': key}}
+            Document={"S3Object": {"Bucket": bucket, "Name": key}}
         )
-        
-        # Extract text
-        extracted_text = ""
-        for item in response["Blocks"]:
-            if item["BlockType"] == "LINE":
-                extracted_text += item["Text"] + "\n"
-        
-        # Store in DynamoDB
+        lines = [b["Text"] for b in response["Blocks"] if b["BlockType"] == "LINE"]
+
         table.put_item(
             Item={
-                'document_id': key,
-                'extracted_text': extracted_text,
-                'processing_date': datetime.now().isoformat()
+                "document_id": key,
+                "extracted_text": "\n".join(lines),
+                "processing_date": datetime.now(timezone.utc).isoformat(),
             }
         )
-        
-        # TODO: Add SNS/SES notification code here
-        
-        return {
-            'statusCode': 200,
-            'body': json.dumps('Processing complete')
-        }
-        
-    except Exception as e:
-        print(f"Error processing {key}: {str(e)}")
-        raise e
-3. S3 Event Configuration
-Configure S3 bucket to trigger Lambda function on object creation:
+        print(f"Processed {key}: {len(lines)} lines")
+```
 
-bash
+Errors aren't caught, so Lambda records the failure and retries it. Uploading a file with the same name replaces the earlier result.
+
+## 3. Connect S3 to Lambda
+
+Allow the bucket to run the function:
+
+```bash
+aws lambda add-permission \
+  --function-name document-processor \
+  --statement-id s3-invoke \
+  --action lambda:InvokeFunction \
+  --principal s3.amazonaws.com \
+  --source-arn arn:aws:s3:::your-document-bucket \
+  --source-account ACCOUNT_ID
+```
+
+Save this as `notification.json`:
+
+```json
+{
+  "LambdaFunctionConfigurations": [
+    {
+      "LambdaFunctionArn": "arn:aws:lambda:REGION:ACCOUNT_ID:function:document-processor",
+      "Events": ["s3:ObjectCreated:*"]
+    }
+  ]
+}
+```
+
+Then apply it. This replaces any notifications already set on the bucket.
+
+```bash
 aws s3api put-bucket-notification-configuration \
   --bucket your-document-bucket \
   --notification-configuration file://notification.json
-Common Issues & Troubleshooting
-Issue	Solution
-Textract returns empty response	Verify file format (PNG/JPEG/PDF) and quality
-Access denied errors	Check IAM role permissions for Textract and S3
-Lambda timeout	Increase timeout (Textract processing can take several seconds)
-Large file processing	Use async Textract API with SNS notifications
-Testing the Integration
-Upload a sample receipt to S3 bucket
+```
 
-Check CloudWatch logs for Lambda execution
+## 4. Test it
 
-Verify results in DynamoDB table
+1. Upload a clear PNG or JPEG receipt to the bucket.
+2. Check the function's CloudWatch logs for a `Processed` message.
+3. Check that the text is in the `ExtractedTextResults` table.
 
-Confirm notification delivery
+## Troubleshooting
 
-Additional Resources
-Textract Documentation
+| Problem | What to check |
+|---|---|
+| No text returned | The image is clear and the file is a supported type |
+| Access denied | The role has all three permissions above, with your own names filled in |
+| Function times out | Increase the timeout |
+| Multi-page PDF or TIFF fails | Use Textract's asynchronous API instead |
 
-Lambda S3 Trigger Setup
+## Further reading
 
-Textract Boto3 Reference
-
-This enhanced documentation provides the necessary technical details for implementing Textract integration while maintaining alignment with the existing serverless architecture.
-"Closes #1 - Adds detailed Textract integration guide"
+- [Amazon Textract Developer Guide](https://docs.aws.amazon.com/textract/latest/dg/what-is.html)
+- [Using Lambda with Amazon S3](https://docs.aws.amazon.com/lambda/latest/dg/with-s3.html)
